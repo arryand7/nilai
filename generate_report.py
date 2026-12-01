@@ -22,33 +22,11 @@ import json
 import pandas as pd
 import numpy as np
 
+from categories import CATEGORIES
+
 # ---------------------------------------------------------------------------
-# KONFIGURASI MATA PELAJARAN & ALIAS NIS
+# ALIAS NIS (berlaku untuk semua kategori; daftar mapel ada di categories.py)
 # ---------------------------------------------------------------------------
-KNOWN_SUBJECTS = {
-    'INDONESIA': ('INDONESIA', 'Wajib'),
-    'BAHASA INDONESIA': ('INDONESIA', 'Wajib'),
-    'INGGRIS': ('INGGRIS', 'Wajib'),
-    'BAHASA INGGRIS': ('INGGRIS', 'Wajib'),
-    'MATEMATIKA': ('MATEMATIKA', 'Wajib'),
-    'MATEMATIKA-LANJUT': ('MATEMATIKA-LANJUT', 'Pilihan'),
-    'MATLANJUT': ('MATEMATIKA-LANJUT', 'Pilihan'),
-    'MATEMATIKA LANJUT': ('MATEMATIKA-LANJUT', 'Pilihan'),
-    'FISIKA': ('FISIKA', 'Pilihan'),
-    'KIMIA': ('KIMIA', 'Pilihan'),
-    'BIOLOGI': ('BIOLOGI', 'Pilihan'),
-    'EKONOMI': ('EKONOMI', 'Pilihan'),
-    'GEOGRAFI': ('GEOGRAFI', 'Pilihan'),
-    'SOSIOLOGI': ('SOSIOLOGI', 'Pilihan'),
-    'PPKN': ('PPKN', 'Pilihan'),
-    'PENDIDIKAN PANCASILA': ('PPKN', 'Pilihan'),
-    'PENDIDIKAN': ('PPKN', 'Pilihan'),
-    'ARAB': ('ARAB', 'Pilihan'),
-    'BAHASA ARAB': ('ARAB', 'Pilihan'),
-    'INGGRIS-LANJUT': ('INGGRIS-LANJUT', 'Pilihan'),
-    'INGGRIS LANJUT': ('INGGRIS-LANJUT', 'Pilihan'),
-    'BAHASA INGGRIS LANJUT': ('INGGRIS-LANJUT', 'Pilihan'),
-}
 
 # Merger otomatis data siswa jika ada salah input NIS di masa lalu
 NIS_ALIAS_MAP = {
@@ -100,7 +78,7 @@ def parse_filename(filepath):
 # ---------------------------------------------------------------------------
 # 2. DETEKSI SHEET TERBAIK DALAM FILE EXCEL
 # ---------------------------------------------------------------------------
-def find_best_sheet(xl):
+def find_best_sheet(xl, subjects):
     """
     Menemukan sheet yang berisi kolom Rekap Nilai paling lengkap.
     """
@@ -114,7 +92,7 @@ def find_best_sheet(xl):
             has_nama = any('NAMA' in c for c in cols)
             if not (has_nis and has_nama):
                 continue
-            count = sum(1 for c in cols if c in KNOWN_SUBJECTS)
+            count = sum(1 for c in cols if c in subjects)
             if count > best_count:
                 best_count = count
                 best_sheet = sheet_name
@@ -129,27 +107,28 @@ def find_best_sheet(xl):
 # ---------------------------------------------------------------------------
 # 3. MEMUAT & MENSTANDARKAN DATA
 # ---------------------------------------------------------------------------
-def load_all_scores(data_dir="data_nilai"):
+def find_data_files(data_dir):
+    """Daftar file Excel di data_dir ([] jika folder tidak ada atau kosong)."""
+    if not os.path.isdir(data_dir):
+        return []
+    return sorted(glob.glob(os.path.join(data_dir, '*.xlsx'))) or sorted(glob.glob(os.path.join(data_dir, '*.xls')))
+
+
+# Kolom non-mapel yang wajar ada di file Excel (tidak perlu diperingatkan)
+META_COLUMNS = {'NO', 'KELAS'}
+
+
+def load_all_scores(files, subjects, zero_is_missing=False):
     """
-    Membaca seluruh file .xlsx dari folder data_dir (atau fallback ke root jika kosong).
+    Membaca file Excel pada daftar `files`; `subjects` adalah peta nama kolom ->
+    (mapel baku, kelompok) dari categories.py. Jika `zero_is_missing`, nilai 0
+    dianggap "tidak mengerjakan" dan dilewati (agar tidak menyeret rata-rata).
     Mengembalikan DataFrame dengan kolom:
     ['nis', 'nama', 'mapel', 'kategori', 'tryout', 'jenis', 'score']
     """
-    files = []
-    if os.path.exists(data_dir):
-        files = sorted(glob.glob(os.path.join(data_dir, '*.xlsx')))
-        if not files:
-            files = sorted(glob.glob(os.path.join(data_dir, '*.xls')))
-
-    if not files:
-        print(f"[INFO] Folder '{data_dir}' kosong/tidak ditemukan. Mencari file di direktori saat ini...")
-        files = sorted(glob.glob('*.xlsx'))
-
-    if not files:
-        raise FileNotFoundError(f"Tidak ditemukan file .xlsx di '{data_dir}' maupun di direktori saat ini.")
-
     print(f"[INFO] Ditemukan {len(files)} file Excel untuk diproses:")
     records = []
+    skipped_zero = 0
 
     for filepath in files:
         score_type, category, tryout_num = parse_filename(filepath)
@@ -157,7 +136,7 @@ def load_all_scores(data_dir="data_nilai"):
 
         try:
             xl = pd.ExcelFile(filepath)
-            sheet_name = find_best_sheet(xl)
+            sheet_name = find_best_sheet(xl, subjects)
             df = xl.parse(sheet_name)
         except Exception as e:
             print(f"     [PERINGATAN] Gagal membaca {filepath}: {e}")
@@ -170,6 +149,16 @@ def load_all_scores(data_dir="data_nilai"):
         if not col_nis or not col_nama:
             print(f"     [PERINGATAN] Kolom NIS atau NAMA tidak ditemukan di sheet '{sheet_name}'. Dilewati.")
             continue
+
+        unknown_cols = [
+            str(c) for c in df.columns
+            if c not in (col_nis, col_nama)
+            and str(c).strip().upper() not in subjects
+            and str(c).strip().upper() not in META_COLUMNS
+            and not str(c).startswith('Unnamed')
+        ]
+        if unknown_cols:
+            print(f"     [PERINGATAN] Kolom tidak dikenali (diabaikan): {unknown_cols}")
 
         # Ekstrak data nilai per baris
         for _, row in df.iterrows():
@@ -185,12 +174,15 @@ def load_all_scores(data_dir="data_nilai"):
 
             for col in df.columns:
                 col_norm = str(col).strip().upper()
-                if col_norm in KNOWN_SUBJECTS:
-                    std_mapel, std_cat = KNOWN_SUBJECTS[col_norm]
+                if col_norm in subjects:
+                    std_mapel, std_cat = subjects[col_norm]
                     val = row[col]
                     try:
                         num_val = float(val)
                         if pd.notna(num_val):
+                            if zero_is_missing and num_val == 0:
+                                skipped_zero += 1
+                                continue
                             records.append({
                                 'nis': str(raw_nis),
                                 'nama': str(raw_nama),
@@ -208,13 +200,25 @@ def load_all_scores(data_dir="data_nilai"):
 
     df_scores = pd.DataFrame(records)
     print(f"\n[SUKSES] Total {len(df_scores)} catatan nilai dimuat untuk {df_scores['nis'].nunique()} siswa.")
+    if skipped_zero:
+        print(f"[INFO] {skipped_zero} nilai 0 dilewati (dianggap tidak mengerjakan).")
     return df_scores
 
 
 # ---------------------------------------------------------------------------
 # 4. KALKULASI STATISTIK DENGAN PANDAS
 # ---------------------------------------------------------------------------
-def compute_dashboard_data(df):
+def _records_without_nan(frame):
+    """DataFrame -> list of dict dengan NaN diganti None dan peringkat/jumlah jadi int (JSON valid)."""
+    records = frame.astype(object).where(frame.notna(), None).to_dict(orient='records')
+    for r in records:
+        for key in ('rank_irt', 'rank_biasa', 'count_irt', 'count_biasa'):
+            if r.get(key) is not None:
+                r[key] = int(r[key])
+    return records
+
+
+def compute_dashboard_data(df, groups):
     """
     Menghitung seluruh metrik analitik:
     - Ringkasan Eksekutif
@@ -236,8 +240,7 @@ def compute_dashboard_data(df):
     overall_avg_irt = round(float(irt_df['score'].mean()), 2) if has_irt and len(irt_df) else None
     overall_avg_biasa = round(float(biasa_df['score'].mean()), 2) if has_biasa and len(biasa_df) else None
 
-    unique_wajib = sorted(df[df['kategori'] == 'Wajib']['mapel'].unique().tolist())
-    unique_pilihan = sorted(df[df['kategori'] == 'Pilihan']['mapel'].unique().tolist())
+    group_counts = {g: int(df[df['kategori'] == g]['mapel'].nunique()) for g in groups}
     all_subjects = sorted(df['mapel'].unique().tolist())
 
     # 2. Peringkat Siswa
@@ -300,11 +303,9 @@ def compute_dashboard_data(df):
             trend['avg_biasa'][str(t)] = round(float(t_biasa.mean()), 2) if len(t_biasa) else None
         return trend
 
-    overall_trend = {
-        'all': get_tryout_trend(df),
-        'wajib': get_tryout_trend(df[df['kategori'] == 'Wajib']),
-        'pilihan': get_tryout_trend(df[df['kategori'] == 'Pilihan'])
-    }
+    overall_trend = {'all': get_tryout_trend(df)}
+    for g in groups:
+        overall_trend[g] = get_tryout_trend(df[df['kategori'] == g])
 
     # 5. Detail per Mata Pelajaran
     subject_details = {}
@@ -430,13 +431,13 @@ def compute_dashboard_data(df):
             'overall_avg_biasa': overall_avg_biasa,
             'total_scores_irt': len(irt_df),
             'total_scores_biasa': len(biasa_df),
-            'total_wajib': len(unique_wajib),
-            'total_pilihan': len(unique_pilihan),
+            'groups': groups,
+            'group_counts': group_counts,
             'tryouts': tryouts,
             'has_irt': has_irt,
             'has_biasa': has_biasa
         },
-        'students_ranking': st_merged.to_dict(orient='records'),
+        'students_ranking': _records_without_nan(st_merged),
         'subjects_summary': subj_df.to_dict(orient='records'),
         'overall_trend': overall_trend,
         'subject_details': subject_details,
@@ -447,7 +448,7 @@ def compute_dashboard_data(df):
 # ---------------------------------------------------------------------------
 # 5. GENERATE RAW HTML SINGLE FILE (DENGAN GRAFIK TERPISAH IRT & BIASA)
 # ---------------------------------------------------------------------------
-def generate_html_report(data, output_path="index.html"):
+def generate_html_report(data, category, output_path):
     """
     Menghasilkan file HTML tunggal dengan desain UI/UX kelas dunia,
     CSS Glassmorphism responsif, dan Chart.js interaktif.
@@ -460,16 +461,42 @@ def generate_html_report(data, output_path="index.html"):
     student_details = data['student_details']
 
     # Serialisasi data ke JSON untuk Chart.js & skrip interaktif
-    json_summary = json.dumps(summary, ensure_ascii=False)
-    json_overall_trend = json.dumps(overall_trend, ensure_ascii=False)
-    json_subjects_summary = json.dumps(subjects_summary, ensure_ascii=False)
-    json_students_ranking = json.dumps(students_ranking, ensure_ascii=False)
-    json_subject_details = json.dumps(subject_details, ensure_ascii=False)
-    json_student_details = json.dumps(student_details, ensure_ascii=False)
+    def to_json(obj):
+        # allow_nan=False: NaN bukan JSON valid dan lolos filter `!== null` di JS sehingga data kosong ikut tampil
+        return json.dumps(obj, ensure_ascii=False, allow_nan=False)
+
+    json_summary = to_json(summary)
+    json_overall_trend = to_json(overall_trend)
+    json_subjects_summary = to_json(subjects_summary)
+    json_students_ranking = to_json(students_ranking)
+    json_subject_details = to_json(subject_details)
+    json_student_details = to_json(student_details)
 
     irt_avg_display = f"{summary['overall_avg_irt']:.2f}" if summary['overall_avg_irt'] is not None else "—"
     biasa_avg_display = f"{summary['overall_avg_biasa']:.2f}" if summary['overall_avg_biasa'] is not None else "—"
     tryouts_list = ", ".join([f"TO {t}" for t in summary['tryouts']])
+    label = category['label']
+    irt_min, irt_max = category['scales']['irt']
+    biasa_min, biasa_max = category['scales']['biasa']
+    irt_range = f"{irt_min} - {irt_max}"
+    biasa_range = f"{biasa_min} - {biasa_max}"
+    total_mapel = sum(summary['group_counts'].values())
+    group_detail = " &bull; ".join(f"{n} {g}" for g, n in summary['group_counts'].items())
+
+    def group_filter_html(js_function):
+        """Tombol filter kelompok mapel; disembunyikan jika hanya ada satu kelompok."""
+        if len(summary['groups']) < 2:
+            return ""
+        unit = category.get('unit_label', 'Mapel')
+        buttons = [f'<button class="btn-pill active" onclick="{js_function}(\'all\', this)">Semua {unit}</button>']
+        buttons += [
+            f'<button class="btn-pill" onclick="{js_function}(\'{g}\', this)">{unit} {g}</button>'
+            for g in summary['groups']
+        ]
+        return '<div class="btn-group">' + "".join(buttons) + '</div>'
+
+    subject_filter_html = group_filter_html('filterSubjectTable')
+    trend_filter_html = group_filter_html('switchOverallTrend')
 
     sorted_students_for_dropdown = sorted(student_details.values(), key=lambda s: s['nama'])
     student_options_html = "".join([
@@ -488,8 +515,8 @@ def generate_html_report(data, output_path="index.html"):
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Laporan Hasil Tryout Siswa — Pemisahan Grafik Nilai IRT & Nilai Biasa</title>
-    <meta name="description" content="Dashboard interaktif evaluasi tryout siswa dengan visualisasi grafik terpisah untuk Nilai IRT (0-1000) dan Nilai Biasa (0-100).">
+    <title>Laporan Hasil Tryout {label} — Nilai IRT & Nilai Biasa</title>
+    <meta name="description" content="Dashboard interaktif evaluasi tryout {label} dengan visualisasi grafik terpisah untuk Nilai IRT ({irt_range}) dan Nilai Biasa ({biasa_range}).">
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800;900&display=swap" rel="stylesheet">
@@ -665,16 +692,31 @@ def generate_html_report(data, output_path="index.html"):
             border: 1px solid rgba(16, 185, 129, 0.4);
         }}
 
-        .badge-wajib {{
+        .badge-group-0 {{
             background: rgba(59, 130, 246, 0.15);
             color: #60a5fa;
             border: 1px solid rgba(59, 130, 246, 0.3);
         }}
 
-        .badge-pilihan {{
+        .badge-group-1 {{
             background: rgba(168, 85, 247, 0.15);
             color: #c084fc;
             border: 1px solid rgba(168, 85, 247, 0.3);
+        }}
+
+        .back-link {{
+            color: var(--text-secondary);
+            text-decoration: none;
+            font-size: 13px;
+            font-weight: 600;
+            padding: 6px 12px;
+            border: 1px solid var(--border);
+            border-radius: var(--radius-sm);
+        }}
+
+        .back-link:hover {{
+            color: var(--text-primary);
+            background: rgba(255, 255, 255, 0.06);
         }}
 
         /* Section Layout */
@@ -1013,10 +1055,11 @@ def generate_html_report(data, output_path="index.html"):
     <!-- Top Navigation -->
     <header class="top-navbar">
         <div class="brand">
-            <div class="brand-badge">TRYOUT ANALYTICS</div>
+            <div class="brand-badge">TRYOUT {label}</div>
             <div class="brand-title">Laporan Nilai IRT & Biasa</div>
         </div>
         <nav class="nav-links">
+            <a class="back-link" href="index.html">← Ganti Kategori</a>
             <a href="#dashboard">Dashboard</a>
             <a href="#rankings">Peringkat</a>
             <a href="#subjects">Kinerja Mapel</a>
@@ -1030,9 +1073,9 @@ def generate_html_report(data, output_path="index.html"):
 
         <!-- Hero Title -->
         <section class="hero" id="dashboard">
-            <div class="hero-badge">📊 Evaluasi Hasil Tryout Siswa</div>
-            <h1>Dashboard Kinerja Tryout: Nilai IRT & Nilai Biasa</h1>
-            <p>Visualisasi grafik skala independen: Nilai IRT (rentang 0 - 1000) dan Nilai Biasa (rentang 0 - 100) serta analisis detail per siswa dengan rincian mapel yang aktif dikerjakan.</p>
+            <div class="hero-badge">📊 Evaluasi Hasil Tryout {label}</div>
+            <h1>Dashboard Kinerja Tryout {label}: Nilai IRT & Nilai Biasa</h1>
+            <p>Visualisasi grafik skala independen: Nilai IRT (rentang {irt_range}) dan Nilai Biasa (rentang {biasa_range}) serta analisis detail per siswa dengan rincian mapel yang aktif dikerjakan.</p>
         </section>
 
         <!-- 1. Executive Summary Cards -->
@@ -1050,7 +1093,7 @@ def generate_html_report(data, output_path="index.html"):
                         <span class="badge badge-irt">IRT</span>
                     </div>
                     <div class="stat-value text-irt">{irt_avg_display}</div>
-                    <div class="stat-detail">Skala 0 - 1000 &bull; {summary['total_scores_irt']} nilai</div>
+                    <div class="stat-detail">Skala {irt_range} &bull; {summary['total_scores_irt']} nilai</div>
                 </div>
 
                 <div class="stat-card" style="border-top: 3px solid var(--accent-biasa);">
@@ -1059,13 +1102,13 @@ def generate_html_report(data, output_path="index.html"):
                         <span class="badge badge-biasa">Biasa</span>
                     </div>
                     <div class="stat-value text-biasa">{biasa_avg_display}</div>
-                    <div class="stat-detail">{"Skala 0 - 100 • " + str(summary['total_scores_biasa']) + " nilai" if summary['total_scores_biasa'] > 0 else "Belum ada file data Biasa"}</div>
+                    <div class="stat-detail">{f"Skala {biasa_range} • {summary['total_scores_biasa']} nilai" if summary['total_scores_biasa'] > 0 else "Belum ada file data Biasa"}</div>
                 </div>
 
                 <div class="stat-card">
                     <div class="stat-label">📚 Cakupan Mapel</div>
-                    <div class="stat-value">{summary['total_wajib'] + summary['total_pilihan']} <span style="font-size: 14px; color: var(--text-muted); font-weight: 500;">Mapel</span></div>
-                    <div class="stat-detail">{summary['total_wajib']} Wajib &bull; {summary['total_pilihan']} Pilihan</div>
+                    <div class="stat-value">{total_mapel} <span style="font-size: 14px; color: var(--text-muted); font-weight: 500;">Mapel</span></div>
+                    <div class="stat-detail">{group_detail}</div>
                 </div>
 
                 <div class="stat-card">
@@ -1160,11 +1203,7 @@ def generate_html_report(data, output_path="index.html"):
                         <p>Komparasi performa rata-rata, nilai tertinggi, dan nilai terendah antara IRT vs Biasa</p>
                     </div>
                 </div>
-                <div class="btn-group">
-                    <button class="btn-pill active" onclick="filterSubjectTable('all', this)">Semua Mapel</button>
-                    <button class="btn-pill" onclick="filterSubjectTable('Wajib', this)">Mapel Wajib</button>
-                    <button class="btn-pill" onclick="filterSubjectTable('Pilihan', this)">Mapel Pilihan</button>
-                </div>
+                {subject_filter_html}
             </div>
 
             <div class="table-card">
@@ -1200,11 +1239,7 @@ def generate_html_report(data, output_path="index.html"):
                         <p>Visualisasi grafik terpisah dengan skala sumbu Y independen untuk Nilai IRT dan Nilai Biasa</p>
                     </div>
                 </div>
-                <div class="btn-group">
-                    <button class="btn-pill active" onclick="switchOverallTrend('all', this)">Semua Mapel</button>
-                    <button class="btn-pill" onclick="switchOverallTrend('wajib', this)">Mapel Wajib</button>
-                    <button class="btn-pill" onclick="switchOverallTrend('pilihan', this)">Mapel Pilihan</button>
-                </div>
+                {trend_filter_html}
             </div>
 
             <div class="grid-2col">
@@ -1213,7 +1248,7 @@ def generate_html_report(data, output_path="index.html"):
                     <div class="chart-box-header">
                         <div class="chart-box-title">
                             <span>🔮 Tren Rata-rata Nilai IRT</span>
-                            <span class="badge badge-irt">Skala 0 - 1000</span>
+                            <span class="badge badge-irt">Skala {irt_range}</span>
                         </div>
                     </div>
                     <div class="chart-wrapper">
@@ -1226,7 +1261,7 @@ def generate_html_report(data, output_path="index.html"):
                     <div class="chart-box-header">
                         <div class="chart-box-title">
                             <span>🟢 Tren Rata-rata Nilai Biasa</span>
-                            <span class="badge badge-biasa">Skala 0 - 100</span>
+                            <span class="badge badge-biasa">Skala {biasa_range}</span>
                         </div>
                     </div>
                     <div class="chart-wrapper" id="overallTrendBiasaWrapper">
@@ -1280,7 +1315,7 @@ def generate_html_report(data, output_path="index.html"):
     </main>
 
     <footer>
-        <p>Laporan Hasil Tryout Siswa &bull; Dibuat secara otomatis dengan Python & Pandas &bull; Grafik Skala Terpisah IRT & Biasa</p>
+        <p>Laporan Hasil Tryout {label} &bull; Dibuat secara otomatis dengan Python & Pandas &bull; Grafik Skala Terpisah IRT & Biasa</p>
     </footer>
 
     <!-- INJEKSI DATASET JSON KE CLIENT-SIDE JAVASCRIPT -->
@@ -1291,6 +1326,9 @@ def generate_html_report(data, output_path="index.html"):
         const studentsRanking = {json_students_ranking};
         const subjectDetails = {json_subject_details};
         const studentDetails = {json_student_details};
+
+        // Kelas warna badge kelompok mapel mengikuti urutan kelompok di categories.py
+        const groupBadgeClass = (group) => `badge-group-${{Math.max(0, summaryData.groups.indexOf(group)) % 2}}`;
 
         // Palet warna cerah untuk membedakan mata pelajaran siswa
         const subjectPalette = [
@@ -1414,7 +1452,7 @@ def generate_html_report(data, output_path="index.html"):
                         </a>
                     </td>
                     <td>
-                        <span class="badge ${{s.kategori === 'Wajib' ? 'badge-wajib' : 'badge-pilihan'}}">${{s.kategori}}</span>
+                        <span class="badge ${{groupBadgeClass(s.kategori)}}">${{s.kategori}}</span>
                     </td>
                     <td style="text-align: right;" class="text-irt">${{s.avg_irt !== null ? s.avg_irt.toFixed(2) : '—'}}</td>
                     <td style="text-align: right;" class="text-biasa">${{s.avg_biasa !== null ? s.avg_biasa.toFixed(2) : '—'}}</td>
@@ -1460,10 +1498,10 @@ def generate_html_report(data, output_path="index.html"):
                     plugins: {{ tooltip: tooltipStyle }},
                     scales: {{
                         y: {{
-                            suggestedMin: 200,
-                            suggestedMax: 1000,
+                            suggestedMin: {irt_min},
+                            suggestedMax: {irt_max},
                             grid: {{ color: 'rgba(51, 65, 85, 0.3)' }},
-                            title: {{ display: true, text: 'Skor IRT (Skala 0 - 1000)', color: '#818cf8', font: {{ weight: '600' }} }}
+                            title: {{ display: true, text: 'Skor IRT (Skala {irt_range})', color: '#818cf8', font: {{ weight: '600' }} }}
                         }},
                         x: {{ grid: {{ color: 'rgba(51, 65, 85, 0.15)' }} }}
                     }}
@@ -1496,10 +1534,10 @@ def generate_html_report(data, output_path="index.html"):
                     plugins: {{ tooltip: tooltipStyle }},
                     scales: {{
                         y: {{
-                            min: 0,
-                            max: 100,
+                            min: {biasa_min},
+                            max: {biasa_max},
                             grid: {{ color: 'rgba(51, 65, 85, 0.3)' }},
-                            title: {{ display: true, text: 'Nilai Biasa (Skala 0 - 100)', color: '#10b981', font: {{ weight: '600' }} }}
+                            title: {{ display: true, text: 'Nilai Biasa (Skala {biasa_range})', color: '#10b981', font: {{ weight: '600' }} }}
                         }},
                         x: {{ grid: {{ color: 'rgba(51, 65, 85, 0.15)' }} }}
                     }}
@@ -1540,12 +1578,12 @@ def generate_html_report(data, output_path="index.html"):
                     <div class="stat-card">
                         <div class="stat-label text-irt">Rata-rata IRT</div>
                         <div class="stat-value text-irt">${{avgIrt}}</div>
-                        <div class="stat-detail">Skala 0 - 1000</div>
+                        <div class="stat-detail">Skala {irt_range}</div>
                     </div>
                     <div class="stat-card">
                         <div class="stat-label text-biasa">Rata-rata Biasa</div>
                         <div class="stat-value text-biasa">${{avgBiasa}}</div>
-                        <div class="stat-detail">Skala 0 - 100</div>
+                        <div class="stat-detail">Skala {biasa_range}</div>
                     </div>
                 </div>
 
@@ -1555,7 +1593,7 @@ def generate_html_report(data, output_path="index.html"):
                         <div class="chart-box-header">
                             <div class="chart-box-title">
                                 <span>🔮 Tren Nilai IRT — ${{s.name}}</span>
-                                <span class="badge badge-irt">Skala 0 - 1000</span>
+                                <span class="badge badge-irt">Skala {irt_range}</span>
                             </div>
                         </div>
                         <div class="chart-wrapper">
@@ -1567,7 +1605,7 @@ def generate_html_report(data, output_path="index.html"):
                         <div class="chart-box-header">
                             <div class="chart-box-title">
                                 <span>🟢 Tren Nilai Biasa — ${{s.name}}</span>
-                                <span class="badge badge-biasa">Skala 0 - 100</span>
+                                <span class="badge badge-biasa">Skala {biasa_range}</span>
                             </div>
                         </div>
                         <div class="chart-wrapper">
@@ -1636,10 +1674,10 @@ def generate_html_report(data, output_path="index.html"):
                     plugins: {{ tooltip: tooltipStyle }},
                     scales: {{
                         y: {{
-                            suggestedMin: 200,
-                            suggestedMax: 1000,
+                            suggestedMin: {irt_min},
+                            suggestedMax: {irt_max},
                             grid: {{ color: 'rgba(51, 65, 85, 0.3)' }},
-                            title: {{ display: true, text: 'Skor IRT (0 - 1000)', color: '#818cf8', font: {{ weight: '600' }} }}
+                            title: {{ display: true, text: 'Skor IRT ({irt_range})', color: '#818cf8', font: {{ weight: '600' }} }}
                         }},
                         x: {{ grid: {{ color: 'rgba(51, 65, 85, 0.15)' }} }}
                     }}
@@ -1671,10 +1709,10 @@ def generate_html_report(data, output_path="index.html"):
                     plugins: {{ tooltip: tooltipStyle }},
                     scales: {{
                         y: {{
-                            min: 0,
-                            max: 100,
+                            min: {biasa_min},
+                            max: {biasa_max},
                             grid: {{ color: 'rgba(51, 65, 85, 0.3)' }},
-                            title: {{ display: true, text: 'Nilai Biasa (0 - 100)', color: '#10b981', font: {{ weight: '600' }} }}
+                            title: {{ display: true, text: 'Nilai Biasa ({biasa_range})', color: '#10b981', font: {{ weight: '600' }} }}
                         }},
                         x: {{ grid: {{ color: 'rgba(51, 65, 85, 0.15)' }} }}
                     }}
@@ -1795,7 +1833,7 @@ def generate_html_report(data, output_path="index.html"):
                         <div class="chart-box-header">
                             <div class="chart-box-title">
                                 <span>🔮 Perkembangan Nilai IRT per Mapel</span>
-                                <span class="badge badge-irt">Skala 0 - 1000</span>
+                                <span class="badge badge-irt">Skala {irt_range}</span>
                             </div>
                         </div>
                         <div class="chart-wrapper">
@@ -1808,7 +1846,7 @@ def generate_html_report(data, output_path="index.html"):
                         <div class="chart-box-header">
                             <div class="chart-box-title">
                                 <span>🟢 Perkembangan Nilai Biasa per Mapel</span>
-                                <span class="badge badge-biasa">Skala 0 - 100</span>
+                                <span class="badge badge-biasa">Skala {biasa_range}</span>
                             </div>
                         </div>
                         <div class="chart-wrapper" id="studentTrendBiasaWrapper">
@@ -1841,7 +1879,7 @@ def generate_html_report(data, output_path="index.html"):
                                     <tr>
                                         <td>${{idx + 1}}</td>
                                         <td><strong>${{sub.name}}</strong></td>
-                                        <td><span class="badge ${{sub.category === 'Wajib' ? 'badge-wajib' : 'badge-pilihan'}}">${{sub.category}}</span></td>
+                                        <td><span class="badge ${{groupBadgeClass(sub.category)}}">${{sub.category}}</span></td>
                                         ${{allTryouts.map(n => `<td style="text-align: right;">${{sub.scores_irt[String(n)] !== undefined ? sub.scores_irt[String(n)] : '—'}}</td>`).join('')}}
                                         <td style="text-align: right;" class="text-irt">${{sub.avg_irt !== null ? sub.avg_irt.toFixed(2) : '—'}}</td>
                                         ${{summaryData.has_biasa ? allTryouts.map(n => `<td style="text-align: right;">${{sub.scores_biasa[String(n)] !== undefined ? sub.scores_biasa[String(n)] : '—'}}</td>`).join('') : ''}}
@@ -1870,10 +1908,10 @@ def generate_html_report(data, output_path="index.html"):
                     }},
                     scales: {{
                         y: {{
-                            suggestedMin: 200,
-                            suggestedMax: 1000,
+                            suggestedMin: {irt_min},
+                            suggestedMax: {irt_max},
                             grid: {{ color: 'rgba(51, 65, 85, 0.3)' }},
-                            title: {{ display: true, text: 'Skor IRT (0 - 1000)', color: '#818cf8', font: {{ weight: '600' }} }}
+                            title: {{ display: true, text: 'Skor IRT ({irt_range})', color: '#818cf8', font: {{ weight: '600' }} }}
                         }},
                         x: {{ grid: {{ color: 'rgba(51, 65, 85, 0.15)' }} }}
                     }}
@@ -1905,10 +1943,10 @@ def generate_html_report(data, output_path="index.html"):
                         }},
                         scales: {{
                             y: {{
-                                min: 0,
-                                max: 100,
+                                min: {biasa_min},
+                                max: {biasa_max},
                                 grid: {{ color: 'rgba(51, 65, 85, 0.3)' }},
-                                title: {{ display: true, text: 'Nilai Biasa (0 - 100)', color: '#10b981', font: {{ weight: '600' }} }}
+                                title: {{ display: true, text: 'Nilai Biasa ({biasa_range})', color: '#10b981', font: {{ weight: '600' }} }}
                             }},
                             x: {{ grid: {{ color: 'rgba(51, 65, 85, 0.15)' }} }}
                         }}
@@ -1964,26 +2002,143 @@ def generate_html_report(data, output_path="index.html"):
 # ---------------------------------------------------------------------------
 # MAIN EXECUTION
 # ---------------------------------------------------------------------------
+LANDING_TEMPLATE = """<!DOCTYPE html>
+<html lang="id">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Laporan Nilai Tryout Siswa — Pilih Kategori</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;800;900&display=swap" rel="stylesheet">
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+            background: #0b0f19;
+            color: #f8fafc;
+            min-height: 100vh;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            padding: 40px 20px;
+            background-image:
+                radial-gradient(at 0% 0%, rgba(99, 102, 241, 0.14) 0px, transparent 50%),
+                radial-gradient(at 100% 100%, rgba(16, 185, 129, 0.10) 0px, transparent 50%);
+            background-attachment: fixed;
+        }
+        .brand-badge {
+            background: linear-gradient(135deg, #6366f1, #8b5cf6);
+            font-weight: 800; font-size: 14px; padding: 6px 12px; border-radius: 8px;
+            letter-spacing: 0.5px; box-shadow: 0 0 15px rgba(99, 102, 241, 0.4);
+            margin-bottom: 20px;
+        }
+        h1 {
+            font-size: clamp(26px, 4vw, 38px); font-weight: 900; letter-spacing: -1px;
+            margin-bottom: 10px; text-align: center;
+            background: linear-gradient(135deg, #ffffff 40%, #94a3b8 100%);
+            -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+        }
+        .subtitle { color: #94a3b8; font-size: 15px; margin-bottom: 40px; text-align: center; }
+        .cards { display: flex; gap: 24px; flex-wrap: wrap; justify-content: center; width: 100%; max-width: 860px; }
+        .card {
+            flex: 1 1 340px; max-width: 420px;
+            background: rgba(19, 27, 46, 0.75); backdrop-filter: blur(12px);
+            border: 1px solid rgba(51, 65, 85, 0.5); border-radius: 20px; padding: 32px 28px;
+            color: inherit; text-decoration: none;
+            box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.4);
+            transition: all 0.25s cubic-bezier(0.4, 0, 0.2, 1);
+        }
+        a.card:hover { transform: translateY(-4px); border-color: rgba(99, 102, 241, 0.6); background: rgba(30, 41, 69, 0.9); }
+        .card.empty { opacity: 0.55; cursor: not-allowed; }
+        .card-icon { font-size: 40px; margin-bottom: 14px; }
+        .card h2 { font-size: 26px; font-weight: 800; letter-spacing: -0.5px; margin-bottom: 6px; }
+        .card p { color: #94a3b8; font-size: 14px; margin-bottom: 20px; }
+        .card-stats { display: flex; gap: 22px; flex-wrap: wrap; }
+        .card-stats div { font-size: 12px; color: #64748b; text-transform: uppercase; letter-spacing: 0.5px; }
+        .card-stats strong { display: block; font-size: 22px; color: #818cf8; letter-spacing: -0.5px; }
+        .card-empty { color: #f59e0b; font-size: 13px; font-weight: 600; }
+    </style>
+</head>
+<body>
+    <div class="brand-badge">TRYOUT ANALYTICS</div>
+    <h1>Laporan Perkembangan Nilai Siswa</h1>
+    <p class="subtitle">Pilih kategori tryout yang ingin dilihat</p>
+    <div class="cards">
+__CARDS__
+    </div>
+</body>
+</html>
+"""
+
+
+def build_landing_page(entries, output_path):
+    """Halaman pilihan kategori. entries: [(category, summary | None)]; None = belum ada data."""
+    cards = []
+    for category, summary in entries:
+        head = (
+            f'<div class="card-icon">{category["icon"]}</div>'
+            f'<h2>{category["label"]}</h2><p>{category["description"]}</p>'
+        )
+        if summary is None:
+            cards.append(
+                f'        <div class="card empty">{head}'
+                f'<div class="card-empty">Belum ada data — taruh file .xlsx di data_nilai/{category["data_dir"]}/</div></div>'
+            )
+        else:
+            stats = (
+                f'<div class="card-stats">'
+                f'<div><strong>{summary["total_students"]}</strong>Siswa</div>'
+                f'<div><strong>{len(summary["tryouts"])}</strong>Tryout</div>'
+                f'<div><strong>{summary["total_scores_irt"] + summary["total_scores_biasa"]}</strong>Nilai</div>'
+                f'</div>'
+            )
+            cards.append(f'        <a class="card" href="{category["output"]}">{head}{stats}</a>')
+
+    with open(output_path, "w", encoding="utf-8") as f:
+        f.write(LANDING_TEMPLATE.replace("__CARDS__", "\n".join(cards)))
+    print(f"[SELESAI] Halaman pilihan kategori: {output_path}")
+
+
 def main():
-    data_dir = sys.argv[1] if len(sys.argv) > 1 else "data_nilai"
-    output_html = sys.argv[2] if len(sys.argv) > 2 else "index.html"
+    data_root = sys.argv[1] if len(sys.argv) > 1 else "data_nilai"
+    output_dir = sys.argv[2] if len(sys.argv) > 2 else "."
 
     print("=" * 70)
-    print("🚀 GENERATOR LAPORAN TRYOUT SISWA (GRAFIK TERPISAH IRT & BIASA)")
+    print("🚀 GENERATOR LAPORAN TRYOUT SISWA (TKA / UTBK)")
     print("=" * 70)
-    print(f"Folder Sumber Data : {data_dir}")
-    print(f"Output File HTML   : {output_html}\n")
+    print(f"Folder Sumber Data : {data_root}")
+    print(f"Folder Output HTML : {output_dir}\n")
 
-    try:
-        df_scores = load_all_scores(data_dir=data_dir)
-        analytics_data = compute_dashboard_data(df_scores)
-        generate_html_report(analytics_data, output_path=output_html)
-        print("\n✨ Pembuatan laporan selesai dengan sukses!")
-    except Exception as e:
-        print(f"\n❌ [ERROR] Terjadi kesalahan saat memproses data: {e}")
-        import traceback
-        traceback.print_exc()
+    os.makedirs(output_dir, exist_ok=True)
+    entries = []
+    failed = False
+
+    for category in CATEGORIES:
+        print(f"\n=== Kategori {category['label']} ===")
+        files = find_data_files(os.path.join(data_root, category['data_dir']))
+        if not files:
+            print(f"[INFO] Tidak ada file Excel di {os.path.join(data_root, category['data_dir'])}. Kategori dilewati.")
+            entries.append((category, None))
+            continue
+
+        try:
+            df_scores = load_all_scores(files, category['subjects'], category.get('zero_is_missing', False))
+            analytics_data = compute_dashboard_data(df_scores, category['groups'])
+            generate_html_report(analytics_data, category, os.path.join(output_dir, category['output']))
+            entries.append((category, analytics_data['summary']))
+        except Exception as e:
+            print(f"\n❌ [ERROR] Gagal memproses kategori {category['label']}: {e}")
+            import traceback
+            traceback.print_exc()
+            entries.append((category, None))
+            failed = True
+
+    build_landing_page(entries, os.path.join(output_dir, "index.html"))
+    if failed:
         sys.exit(1)
+    print("\n✨ Pembuatan laporan selesai dengan sukses!")
 
 
 if __name__ == "__main__":
